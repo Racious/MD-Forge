@@ -61,4 +61,17 @@ describe('supported file entry points (mocked native transport)', () => {
     expect(mocks.invoke).toHaveBeenCalledWith('acknowledge_open_file', { requestId: 9, outcome: 'unsupported', detail: null });
     expect(mocks.check).not.toHaveBeenCalled();
   });
+  it('checks for updates once, five seconds after the session handshake', async () => {
+    mocks.check.mockResolvedValue(null);
+    expect(mocks.invoke).toHaveBeenCalledWith('frontend_ready');
+    await vi.advanceTimersByTimeAsync(4999); expect(mocks.check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1); expect(mocks.check).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000); expect(mocks.check).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('dialog')!.open).toBe(false);
+  });
+  it('does not check after the window content is gone', async () => {
+    app.unmount(); await vi.advanceTimersByTimeAsync(10_000);
+    expect(mocks.check).not.toHaveBeenCalled();
+    app = createApp({ template: '<div />' }); app.mount(root);
+  });
 });

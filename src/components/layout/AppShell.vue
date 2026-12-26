@@ -12,6 +12,7 @@ import CommandPalette from './CommandPalette.vue';
 import { useEditorStore } from '../../stores/editorStore';
 import { useKeyboardShortcuts } from '../../composables/useKeyboardShortcuts';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { useUpdateStore } from '../../stores/updateStore';
 import { usePaneZoom } from '../../composables/usePaneZoom';
 import PaneZoomControls from '../editor/PaneZoomControls.vue';
 import CodePreview from '../editor/CodePreview.vue';
@@ -23,8 +24,9 @@ const showSettings = ref(false);
 const showPalette = ref(false);
 const shellRef = ref<HTMLElement | null>(null);
 const settingsStore = useSettingsStore();
+const updateStore = useUpdateStore();
 usePaneZoom(shellRef, () => editorStore.viewMode,
-  () => showSettings.value || showPalette.value, () => !!editorStore.currentDocument);
+  () => showSettings.value || showPalette.value || updateStore.dialog !== null, () => !!editorStore.currentDocument);
 
 function toggleSettings(): void {
   showSettings.value = !showSettings.value;

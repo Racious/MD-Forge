@@ -1,25 +1,26 @@
 <script setup lang="ts">
-import { onMounted } from 'vue';
+import { onBeforeUnmount, onMounted } from 'vue';
 import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { check } from '@tauri-apps/plugin-updater';
-import { relaunch } from '@tauri-apps/plugin-process';
-import { ask } from '@tauri-apps/plugin-dialog';
 import { useSettingsStore } from './stores/settingsStore';
 import { useFileStore } from './stores/fileStore';
 import { useEditorStore } from './stores/editorStore';
+import { useUpdateStore } from './stores/updateStore';
 import { extractFileName, getDocumentType, isSupportedFile } from './domain/file.types';
 import { readFile } from './services/fileSystemService';
-import { notifyPortableReleaseUpdate } from './services/releaseUpdateService';
 import { executeOpenFileAction, type OpenFileOutcome } from './services/openFileRequestService';
 import AppShell from './components/layout/AppShell.vue';
+import UpdateDialog from './components/common/UpdateDialog.vue';
 import HomePage from './pages/HomePage.vue';
 import { useToast } from './composables/useToast';
 
 const settingsStore = useSettingsStore();
 const fileStore = useFileStore();
 const editorStore = useEditorStore();
+const updateStore = useUpdateStore();
+let updateTimer: number | undefined;
+let unmounted = false;
 
 // 全域 toast 反饋（複製等動作）；解構成頂層變數讓模板自動解包 ref
 const { message: toastMessage } = useToast();
@@ -105,31 +106,12 @@ onMounted(async () => {
     }
   });
 
-  // 啟動更新檢查：安裝版優先走原生更新，失敗則改為引導攜帶版下載
-  window.setTimeout(async () => {
-    let handledByInstaller = false;
-    try {
-      const update = await check();
-      if (update) {
-        handledByInstaller = true;
-        const yes = await ask(
-          `MD Forge ${update.version} is available.\nDownload and install automatically?`,
-          { title: 'Update Available', okLabel: 'Install', cancelLabel: 'Later' }
-        );
-        if (yes) {
-          await update.downloadAndInstall();
-          await relaunch();
-        }
-      }
-    } catch {
-      // 靜默略過（網路錯誤等）
-    }
-
-    // 安裝版未處理時，走攜帶版引導下載
-    if (!handledByInstaller) {
-      await notifyPortableReleaseUpdate();
-    }
-  }, 5000);
+  // 還原完成後稍候再檢查更新，避開啟動負載；無更新或失敗都不打擾
+  if (!unmounted) updateTimer = window.setTimeout(() => updateStore.checkForUpdates({ silent: true }), 5000);
+});
+onBeforeUnmount(() => {
+  unmounted = true;
+  window.clearTimeout(updateTimer);
 });
 </script>
 
@@ -139,6 +121,8 @@ onMounted(async () => {
       <HomePage />
     </template>
   </AppShell>
+
+  <UpdateDialog />
 
   <!-- 全域 toast 反饋 -->
   <Transition name="toast">

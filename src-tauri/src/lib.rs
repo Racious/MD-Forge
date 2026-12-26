@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod update_cleanup;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -6,7 +9,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager, State};
+use tauri::{
+    utils::{config::BundleType, platform::bundle_type},
+    Emitter, Manager, State,
+};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Clone, Debug)]
@@ -456,6 +462,33 @@ fn acknowledge_open_file(
     }
 }
 
+/// 辨別安裝版與免安裝版；三項線索須彼此一致，否則回報 unknown 由使用者選擇。
+/// 免安裝版是打包後還原的單一執行檔，沒有打包標記，旁邊也沒有安裝程式放置的資源與解除安裝程式。
+fn classify_installation(
+    bundle: Option<BundleType>,
+    has_resource: bool,
+    has_uninstaller: bool,
+) -> &'static str {
+    match (bundle, has_resource, has_uninstaller) {
+        (Some(BundleType::Nsis), true, true) | (Some(BundleType::Msi), true, _) => "installed",
+        (None, false, false) => "portable",
+        _ => "unknown",
+    }
+}
+
+#[tauri::command]
+fn installation_kind() -> &'static str {
+    let Ok(exe) = std::env::current_exe() else {
+        return "unknown";
+    };
+    let beside = |name: &str| exe.with_file_name(name).is_file();
+    classify_installation(
+        bundle_type(),
+        beside("json-file-icon-forge.ico"),
+        beside("uninstall.exe"),
+    )
+}
+
 fn reveal_main_window(window: &tauri::WebviewWindow) {
     let _ = window.show();
     if window.is_minimized().unwrap_or(false) {
@@ -498,6 +531,7 @@ pub fn run() {
             save_html_file,
             frontend_ready,
             acknowledge_open_file,
+            installation_kind,
         ])
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
@@ -506,6 +540,11 @@ pub fn run() {
                 }
                 reveal_main_window(&window);
             }
+            // 背景清理過期的更新暫存；不阻塞啟動，執行緒建不起來就等下次啟動
+            #[cfg(windows)]
+            let _ = std::thread::Builder::new()
+                .name("update-cleanup".into())
+                .spawn(update_cleanup::run);
             let args: Vec<String> = std::env::args().collect();
             if let Some(path) = args.get(1) {
                 submit_open_file(app.handle(), path.clone(), "cold_start");
@@ -523,6 +562,30 @@ mod tests {
         sync::{mpsc, Arc, Barrier},
         thread,
     };
+
+    #[test]
+    fn installation_kind_requires_consistent_evidence() {
+        let kinds = [
+            (Some(BundleType::Nsis), true, true, "installed"),
+            (Some(BundleType::Msi), true, false, "installed"),
+            (Some(BundleType::Msi), true, true, "installed"),
+            (None, false, false, "portable"),
+            // 只複製執行檔、標記遺失、開發組建等，一律不猜
+            (Some(BundleType::Nsis), false, false, "unknown"),
+            (Some(BundleType::Nsis), true, false, "unknown"),
+            (Some(BundleType::Msi), false, false, "unknown"),
+            (None, true, true, "unknown"),
+            (None, true, false, "unknown"),
+            (None, false, true, "unknown"),
+        ];
+        for (bundle, resource, uninstaller, expected) in kinds {
+            assert_eq!(
+                classify_installation(bundle.clone(), resource, uninstaller),
+                expected,
+                "{bundle:?} {resource} {uninstaller}"
+            );
+        }
+    }
 
     #[test]
     fn shared_file_registry_covers_aliases_and_case() {

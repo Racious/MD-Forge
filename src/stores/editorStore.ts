@@ -7,6 +7,7 @@ import { readFile, saveFile, saveFileAs } from '../services/fileSystemService';
 import { addRecentFile } from '../services/recentFileService';
 import { extractFileName, getDocumentType, isSupportedFile } from '../domain/file.types';
 import { detectLineEnding, formatJsonContent } from '../services/documentTextService';
+import { trackWork } from '../services/updateGuard';
 import { useSettingsStore } from './settingsStore';
 
 function resolveImageSrcs(html: string, docPath: string): string {
@@ -51,6 +52,8 @@ export const useEditorStore = defineStore('editor', () => {
   // Tab state
   const tabs = ref<Tab[]>([]);
   const activeTabId = ref<string | null>(null);
+  // 還原時讀不到原檔的分頁：內容可能只剩這一份，另行儲存前視為未儲存（不寫入 session）
+  const unverifiedTabs = new Set<string>();
 
   const isDirty = computed(() => currentDocument.value?.isDirty ?? false);
   const fileName = computed(() => currentDocument.value?.fileName ?? '');
@@ -64,6 +67,12 @@ export const useEditorStore = defineStore('editor', () => {
     const text = currentDocument.value?.content ?? '';
     return text ? text.split('\n').length : 0;
   });
+
+  /** 結束程式會失去內容的分頁，含非目前頁；不以 session 快取作為已儲存的依據。 */
+  function getUnsavedTabs(): Tab[] {
+    return tabs.value.filter(({ id, document: doc }) =>
+      doc.isDirty || doc.content !== doc.originalContent || (!doc.path && doc.content !== '') || unverifiedTabs.has(id));
+  }
 
   function setContent(content: string): void {
     if (!currentDocument.value) return;
@@ -99,6 +108,8 @@ export const useEditorStore = defineStore('editor', () => {
     doc.originalContent = saved;
     doc.isDirty = doc.content !== saved;
     doc.lastSavedAt = new Date().toISOString();
+    const tab = tabs.value.find(t => t.document === doc);
+    if (tab) unverifiedTabs.delete(tab.id);
     if (currentDocument.value === doc) renderPreview();
     saveSession();
   }
@@ -254,7 +265,11 @@ export const useEditorStore = defineStore('editor', () => {
     }
   }
 
-  async function restoreSession(): Promise<boolean> {
+  function restoreSession(): Promise<boolean> {
+    return trackWork('還原上次的分頁', restoreTabs);
+  }
+
+  async function restoreTabs(): Promise<boolean> {
     try {
       const raw = localStorage.getItem(SESSION_KEY);
       if (!raw) return false;
@@ -275,6 +290,7 @@ export const useEditorStore = defineStore('editor', () => {
             content = tabData.isDirty ? tabData.content : diskContent;
           } catch {
             // 檔案已移除，用 session 內容
+            unverifiedTabs.add(tabData.id);
           }
         }
 
@@ -354,6 +370,7 @@ export const useEditorStore = defineStore('editor', () => {
     tabs,
     activeTabId,
     isDirty,
+    getUnsavedTabs,
     fileName,
     documentType,
     isMarkdownDocument,
