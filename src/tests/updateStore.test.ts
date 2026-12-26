@@ -90,17 +90,38 @@ describe('checking', () => {
     const late = makeUpdate(); gate.resolve(late); await retry;
     expect([store.dialog, store.status]).toEqual([null, 'idle']); expect(late.close).toHaveBeenCalledTimes(1);
   });
-  it('lets a manual check supersede the automatic one and releases the late result', async () => {
-    localStorage.setItem(KEY, '0.4.0');
-    const gate = deferred<unknown>(); const late = makeUpdate(); const current = makeUpdate();
-    mocks.check.mockReturnValueOnce(gate.promise).mockResolvedValueOnce(current);
-    const store = launch();
-    const silent = store.checkForUpdates({ silent: true });
-    await store.checkForUpdates();
-    expect(store.dialog).toBe('available');
-    gate.resolve(late); await silent;
-    expect(store.dialog).toBe('available');
-    expect(late.close).toHaveBeenCalledTimes(1); expect(current.close).not.toHaveBeenCalled();
+  describe('manual clicks during the automatic check', () => {
+    const kinds = () => mocks.invoke.mock.calls.filter(([command]) => command === 'installation_kind').length;
+    async function overlap(result: 'update' | 'none' | 'failure') {
+      localStorage.setItem(KEY, '0.4.1');
+      const gate = deferred<unknown>(); const update = makeUpdate('0.4.1');
+      mocks.check.mockReturnValueOnce(gate.promise);
+      const store = launch();
+      const all = [store.checkForUpdates({ silent: true }), store.checkForUpdates(), store.checkForUpdates()];
+      expect(store.statusMessage).toContain('檢查更新中');
+      if (result === 'failure') gate.reject(new Error('x')); else gate.resolve(result === 'update' ? update : null);
+      await Promise.all(all);
+      expect([mocks.check.mock.calls.length, kinds()]).toEqual([1, 1]);
+      return { store, update };
+    }
+    it.each(['installed', 'portable'])('shares the request and shows a skipped version (%s)', async build => {
+      kind = build;
+      const { store, update } = await overlap('update');
+      expect([store.dialog, store.latestVersion, store.action]).toEqual(['available', '0.4.1', build === 'portable' ? 'download' : 'install']);
+      expect(update.close).not.toHaveBeenCalled();
+      expect(update.download).not.toHaveBeenCalled(); expect(update.install).not.toHaveBeenCalled();
+    });
+    it('reports no update', async () => {
+      const { store } = await overlap('none');
+      expect([store.dialog, store.statusMessage]).toEqual([null, '已是最新版本。']);
+    });
+    it('reports a failure and retries with a new request', async () => {
+      const { store } = await overlap('failure');
+      expect([store.dialog, store.status]).toEqual(['error', 'error']);
+      mocks.check.mockResolvedValueOnce(makeUpdate('0.4.1'));
+      await store.checkForUpdates();
+      expect([store.dialog, mocks.check.mock.calls.length]).toEqual(['available', 2]);
+    });
   });
   it('shares overlapping checks and ignores automatic checks after a manual one', async () => {
     const gate = deferred<null>(); mocks.check.mockReturnValue(gate.promise);
@@ -211,6 +232,24 @@ describe('installing', () => {
     await store.installUpdate();
     expect([update.download.mock.calls.length, update.install.mock.calls.length]).toEqual([2, 1]);
   });
+  it('passes a finite native timeout, and a timed-out download can be left or retried', async () => {
+    const update = makeUpdate(); mocks.check.mockResolvedValue(update);
+    const reports: ((event: unknown) => void)[] = [];
+    update.download.mockImplementation(async (callback: unknown) => {
+      reports.push(callback as (event: unknown) => void);
+      if (reports.length < 3) throw new Error('operation timed out');
+    });
+    const store = launch(); await store.checkForUpdates(); await store.installUpdate();
+    expect(update.download).toHaveBeenLastCalledWith(expect.any(Function), { timeout: 300_000 });
+    expect([store.installPhase, store.installing]).toEqual(['failed', false]);
+    store.dismiss(); expect(store.dialog).toBeNull();
+    await store.checkForUpdates(); await store.installUpdate();
+    reports[0]({ event: 'Finished' }); expect(store.downloadProgress).toBeNull();
+    expect(update.install).not.toHaveBeenCalled();
+    await store.installUpdate();
+    expect(update.download).toHaveBeenLastCalledWith(expect.any(Function), { timeout: 300_000 });
+    expect([update.download, update.install, mocks.relaunch].map(mock => mock.mock.calls.length)).toEqual([3, 1, 1]);
+  });
   it('does not repeat finished stages after install or restart failures', async () => {
     const update = makeUpdate(); mocks.check.mockResolvedValue(update);
     update.install.mockRejectedValueOnce(new Error('disk')); mocks.relaunch.mockRejectedValueOnce(new Error('busy'));
@@ -239,9 +278,9 @@ describe('installation kinds', () => {
   });
   it('falls back to a download-only prompt in the same dialog', async () => {
     mocks.check.mockRejectedValue(new Error('no manifest'));
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ tag_name: 'v0.4.0', body: 'x', html_url: 'https://evil.example/' }) })));
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ tag_name: 'v99.0.0', body: 'x', html_url: 'https://evil.example/' }) })));
     const store = launch(); await store.checkForUpdates({ silent: true });
-    expect([store.dialog, store.action, store.latestVersion, store.currentVersion]).toEqual(['available', 'download', '0.4.0', '0.3.12']);
+    expect([store.dialog, store.action, store.latestVersion, store.currentVersion]).toEqual(['available', 'download', '99.0.0', __APP_VERSION__]);
     await store.installUpdate(); expect(store.installPhase).toBe('idle');
     await store.openReleasePage();
     expect(mocks.openUrl).toHaveBeenCalledWith('https://github.com/Racious/MD-Forge/releases/latest');

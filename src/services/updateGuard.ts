@@ -28,19 +28,24 @@ export async function trackWrite<T>(label: string, work: () => Promise<T>): Prom
   return trackWork(label, work);
 }
 
-/** 不能結束程式的原因；null 表示可以。 */
-export function exitBlocker(unsaved: readonly string[]): string | null {
+function listNames(names: readonly string[]): string {
+  const more = names.length > 5 ? `等 ${names.length} 個分頁` : '';
+  return `${names.slice(0, 5).map(name => `「${name}」`).join('、')}${more}`;
+}
+
+/** 不能結束程式的原因；null 表示可以。unverified 為原檔無法核對的分頁，內容可能是唯一的一份，只建議另存。 */
+export function exitBlocker(unsaved: readonly string[], unverified: readonly string[] = []): string | null {
   const [work] = running.values();
   if (work) return `正在${work}，請完成後再試一次。`;
-  if (!unsaved.length) return null;
-  const names = unsaved.slice(0, 5).map(name => `「${name}」`).join('、');
-  const more = unsaved.length > 5 ? `等 ${unsaved.length} 個分頁` : '';
-  return `尚未儲存：${names}${more}。請先儲存或關閉這些分頁，再重新更新。`;
+  const reasons: string[] = [];
+  if (unsaved.length) reasons.push(`尚未儲存：${listNames(unsaved)}，請先儲存。`);
+  if (unverified.length) reasons.push(`原檔無法核對：${listNames(unverified)}，目前內容可能是唯一的一份，請另存新檔並確認成功。`);
+  return reasons.length ? `${reasons.join('')}完成後再重新更新。` : null;
 }
 
 /** 檢查並同時鎖定，中間沒有 await；回傳非 null 時未鎖定。 */
-export function acquireExit(unsaved: readonly string[]): string | null {
-  const blocked = exitBlocker(unsaved);
+export function acquireExit(unsaved: readonly string[], unverified: readonly string[] = []): string | null {
+  const blocked = exitBlocker(unsaved, unverified);
   if (!blocked) exiting = true;
   return blocked;
 }

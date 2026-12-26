@@ -10,7 +10,14 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { extname, join, normalize, resolve } from 'node:path';
 
-interface Scenario { kind: string; body: string; relaunchFails?: boolean }
+interface Scenario {
+  kind: string; body: string; relaunchFails?: boolean;
+  current?: string; version?: string;
+  /** 路徑含此字串的檔案讀取失敗 */
+  unreadable?: string;
+  disk?: Record<string, string>;
+  checkDelay?: number;
+}
 
 /** 在頁面載入前注入：取代 Tauri 執行環境，記錄每個指令。 */
 function installFakeIpc(scenario: Scenario): void {
@@ -19,25 +26,37 @@ function installFakeIpc(scenario: Scenario): void {
   const calls: { command: string; args: any }[] = [];
   let nextId = 1;
   let finishDownload: (value: number) => void = () => {};
+  let failDownload: (error: Error) => void = () => {};
   let report: (message: unknown) => void = () => {};
   const fake = {
     calls,
+    saveAs: null as string | null,
+    writeFails: false,
     count: (command: string) => calls.filter(call => call.command === command).length,
     progress: (message: unknown) => report(message),
     finish: () => finishDownload(77),
+    timeOut: () => failDownload(new Error('operation timed out')),
     emit: (event: string, payload: unknown) => (listeners[event] ?? []).forEach(id => callbacks.get(id)!({ event, id, payload })),
   };
   const handle = (command: string, args: any): unknown => {
     switch (command) {
       case 'installation_kind': return scenario.kind;
-      case 'read_file': return args.path.includes('dirty') ? '# 原始' : '# 標題\n\n內文';
+      case 'read_file':
+        if (scenario.unreadable && args.path.includes(scenario.unreadable)) throw new Error('模擬讀檔失敗');
+        if (scenario.disk?.[args.path] !== undefined) return scenario.disk[args.path];
+        return args.path.includes('dirty') ? '# 原始' : '# 標題\n\n內文';
       case 'frontend_ready': return 0;
       case 'plugin:event|listen': (listeners[args.event] ??= []).push(args.handler); return nextId++;
-      case 'plugin:updater|check': return { rid: 5, currentVersion: '0.3.12', version: '0.4.0', body: scenario.body };
+      case 'save_file_as': return fake.saveAs;
+      case 'save_file': if (fake.writeFails) throw new Error('模擬寫檔失敗'); return null;
+      case 'plugin:updater|check': {
+        const found = { rid: 5, currentVersion: scenario.current ?? '0.3.12', version: scenario.version ?? '0.4.0', body: scenario.body };
+        return scenario.checkDelay ? new Promise(done => setTimeout(done, scenario.checkDelay, found)) : found;
+      }
       case 'plugin:updater|download': {
         let index = 0;
         report = message => callbacks.get(args.onEvent.id)!({ index: index++, message });
-        return new Promise(done => { finishDownload = done; });
+        return new Promise((done, fail) => { finishDownload = done; failDownload = fail; });
       }
       case 'plugin:process|restart': if (scenario.relaunchFails) throw new Error('模擬重啟失敗'); return null;
       default: return null;
@@ -126,11 +145,12 @@ try {
     await sleep(80);
   };
   /** 以真實滑鼠座標點擊，會被遮住的按鈕就點不到。 */
-  const click = async (label: string): Promise<void> => {
-    const point = await run(`const r=btn(${JSON.stringify(label)}).getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}`);
-    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+  const clickOn = async (element: string, button: 'left' | 'middle' = 'left'): Promise<void> => {
+    const point = await run(`const r=${element}.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}`);
+    for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, ...point, button, clickCount: 1 });
     await sleep(120);
   };
+  const click = (label: string) => clickOn(`btn(${JSON.stringify(label)})`);
   const size = (width: number, height: number) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   const shot = async (name: string): Promise<void> => {
     if (shots) writeFileSync(join(shots, `${name}.png`), Buffer.from((await send('Page.captureScreenshot')).data, 'base64'));
@@ -230,6 +250,101 @@ try {
   await shot('6-portable');
   await click('前往下載頁');
   verify('只開官方頁且未下載', await run(`return [fake.calls.filter(c=>c.command==='plugin:opener|open_url').map(c=>c.args.url),fake.count('plugin:updater|download')]`), [['https://github.com/Racious/MD-Forge/releases/latest'], 0]);
+  // 以下為 v0.4.1 四項修正：目前 0.4.0、新版 0.4.1
+  const next = { kind: 'installed', body: '## v0.4.1\n- 修正', current: '0.4.0', version: '0.4.1' };
+  const cached = (id: string, content: string) => ({ id, path: `C:/fixtures/${id}.md`, fileName: `${id}.md`, content, originalContent: content, isDirty: false });
+  const recovery = () => ({ mdforge_session: JSON.stringify({ tabs: [cached('clean', '乾淨'), cached('lost', 'ONLY COPY')], activeTabId: 'clean' }) });
+  const disk = { 'C:/fixtures/clean.md': '乾淨' };
+  const tabOf = (name: string) => `[...document.querySelectorAll('.tab')].find(t=>t.textContent.includes('${name}'))`;
+  const saved = `(JSON.parse(localStorage.getItem('mdforge_session')).tabs.map(t=>t.content))`;
+  const checkFromSettings = async (): Promise<void> => {
+    await press(',', 2); await until(`$('.settings-drawer')`); await sleep(300);
+    await click('檢查更新'); await until('dlg.open');
+  };
+
+  console.log('— 復原內容：更新阻擋、返回編輯、關閉與另存');
+  await size(1280, 800);
+  await launch({ ...next, disk, unreadable: 'lost' }, recovery());
+  verify('復原分頁可辨識，正常分頁不標示', await run(`return [!!${tabOf('lost.md')}.querySelector('.tab-dirty'),!!${tabOf('clean.md')}.querySelector('.tab-dirty')]`), [true, false]);
+  await checkFromSettings(); await click('立即更新');
+  verify('更新阻擋並建議另存，不引導關閉', await run(`const t=$('.messages').textContent;return [t.includes('「lost.md」'),t.includes('另存新檔'),t.includes('關閉'),fake.count('plugin:updater|download'),fake.count('plugin:updater|install')]`), [true, true, false, 0, 0]);
+  await shot('7-recovery-blocked');
+  await click('返回編輯'); await sleep(400);
+  verify('返回編輯關閉兩層視窗並聚焦編輯區', await run(`return [dlg.open,!!$('.settings-drawer'),$('.tab-active .tab-name').textContent,!!document.activeElement.closest('.cm-content')]`), [false, false, 'lost.md', true]);
+  await send('Input.insertText', { text: 'Z' }); await sleep(80);
+  verify('可直接輸入', await run(`return ${saved}[1]`), 'ZONLY COPY');
+  await press('Backspace', 0, 8);
+  verify('改回原樣仍受保護', await run(`return [${saved}[1],!!${tabOf('lost.md')}.querySelector('.tab-dirty')]`), ['ONLY COPY', true]);
+  const closers: [string, () => Promise<unknown>][] = [
+    ['分頁 X', () => clickOn(`${tabOf('lost.md')}.querySelector('.tab-close')`)],
+    ['Ctrl+W', () => press('w', 2)],
+    ['中鍵', () => clickOn(tabOf('lost.md'), 'middle')],
+    ['命令面板', async () => { await press('k', 2); await send('Input.insertText', { text: '關閉目前分頁' }); await sleep(80); await press('Enter'); }],
+  ];
+  for (const [name, close] of closers) {
+    await close();
+    const asked = await run(`return !!$('.dialog-msg')?.textContent.includes('唯一')`);
+    if (asked) await click('Cancel');
+    verify(`${name}：先確認，取消後保全`, [asked, await run(`return [document.querySelectorAll('.tab').length,${saved}.includes('ONLY COPY')]`)], [true, [2, true]]);
+    if (!asked) await launch({ ...next, disk, unreadable: 'lost' }, { mdforge_session: JSON.stringify({ tabs: [cached('clean', '乾淨'), cached('lost', 'ONLY COPY')], activeTabId: 'lost' }) });
+  }
+  await press('s', 2);
+  verify('Ctrl+S 改走另存，取消後保全且不寫原檔', await run(`return [fake.count('save_file_as'),fake.count('save_file'),!!${tabOf('lost.md')}.querySelector('.tab-dirty')]`), [1, 0, true]);
+  await run(`fake.saveAs='C:/fixtures/saved.md';fake.writeFails=true`); await press('s', 2);
+  verify('另存失敗仍保全', [await run(`return [!!${tabOf('lost.md')}?.querySelector('.tab-dirty'),${saved}.includes('ONLY COPY')]`), pageErrors.splice(0).every(text => text.includes('模擬寫檔失敗'))], [[true, true], true]);
+
+  await launch({ ...next, disk: { ...disk, 'C:/fixtures/lost.md': '磁碟上的另一份' } });
+  verify('重開後原檔可讀但不同，復原內容仍在', await run(`return [${saved}[1],!!${tabOf('lost.md')}.querySelector('.tab-dirty'),fake.count('save_file')]`), ['ONLY COPY', true, 0]);
+  await run(`fake.saveAs='C:/fixtures/saved.md'`); await clickOn(tabOf('lost.md')); await press('s', 2);
+  verify('另存成功才解除，原檔未被寫入', await run(`return [fake.calls.filter(c=>c.command==='save_file').map(c=>c.args),!!${tabOf('saved.md')}?.querySelector('.tab-dirty')]`), [[{ path: 'C:/fixtures/saved.md', content: 'ONLY COPY' }], false]);
+  await clickOn(`${tabOf('saved.md')}.querySelector('.tab-close')`);
+  verify('已另存的分頁直接關閉', await run(`return [!!$('.dialog-msg'),document.querySelectorAll('.tab').length]`), [false, 1]);
+
+  await launch({ ...next, disk, unreadable: 'lost' }, recovery());
+  await press('k', 2); await send('Input.insertText', { text: '僅預覽' }); await sleep(80); await press('Enter');
+  await checkFromSettings(); await click('立即更新'); await click('返回編輯'); await sleep(400);
+  await send('Input.insertText', { text: 'Y' }); await sleep(80);
+  verify('僅預覽時返回編輯也能直接輸入', await run(`return [!!$('.settings-drawer'),${saved}[1]]`), [false, 'YONLY COPY']);
+
+  await launch({ ...next, disk, unreadable: 'lost' }, recovery());
+  await clickOn(`${tabOf('lost.md')}.querySelector('.tab-close')`); if (await run(`return !!btn('Discard')`)) await click('Discard');
+  verify('明確捨棄才移除', await run(`return [document.querySelectorAll('.tab').length,${saved}.includes('ONLY COPY'),fake.count('save_file')]`), [1, false, 0]);
+
+  console.log('— 未展示的舊格式分頁');
+  const old = { ...cached('old', 'SOLE LEGACY'), path: 'C:/fixtures/old.log', fileName: 'old.log' };
+  const kept = `JSON.parse(localStorage.getItem('mdforge_session')).tabs.filter(t=>t.id==='old')`;
+  const touched = `fake.calls.filter(c=>JSON.stringify(c.args??null).includes('old.log')).length`;
+  await launch({ ...next, disk, unreadable: 'lost' }, { mdforge_session: JSON.stringify({ tabs: [old, cached('lost', 'ONLY COPY')], activeTabId: 'lost' }) });
+  for (const round of ['啟動', '重開一次', '重開兩次']) {
+    if (round !== '啟動') await launch({ ...next, disk, unreadable: 'lost' });
+    verify(`${round}：舊快取原樣一次、不展示、不讀寫`, await run(`return [${kept},[...document.querySelectorAll('.tab-name')].map(t=>t.textContent),!!${tabOf('lost.md')}.querySelector('.tab-dirty'),${touched}]`), [[old], ['lost.md'], true, 0]);
+  }
+  await clickOn(`${tabOf('lost.md')}.querySelector('.tab-close')`); await click('Discard');
+  verify('捨棄最後可見分頁後只剩舊快取', await run(`return [JSON.parse(localStorage.getItem('mdforge_session')).tabs,document.querySelectorAll('.tab').length]`), [[old], 0]);
+  await launch({ ...next, disk });
+  await checkFromSettings(); await click('立即更新');
+  verify('舊快取不阻擋更新，捨棄的分頁不復活', await run(`return [${kept},document.querySelectorAll('.tab').length,fake.count('plugin:updater|download'),${touched}]`), [[old], 0, 1, 0]);
+
+  // 以下情境從正常分頁開始
+  await launch({ ...next, disk }, { mdforge_session: JSON.stringify({ tabs: [cached('clean', '乾淨')], activeTabId: 'clean' }) });
+  console.log('— 下載逾時');
+  await checkFromSettings(); await click('立即更新');
+  verify('原生下載帶有限逾時', await run(`return fake.calls.find(c=>c.command==='plugin:updater|download').args.timeout`), 300000);
+  await run(`fake.timeOut()`); await sleep(100);
+  verify('逾時後可重試', await run(`return [dlg.textContent.includes('下載失敗'),!!btn('重試'),btn('下次啟動再提醒').disabled,fake.count('plugin:updater|install')]`), [true, true, false, 0]);
+  await press('Escape');
+  verify('逾時後可退出', await run(`return [dlg.open,fake.count('plugin:updater|install')]`), [false, 0]);
+  await click('檢查更新'); await until('dlg.open'); await click('立即更新'); await run(`fake.timeOut()`); await sleep(100);
+  await click('重試'); await run(`fake.finish()`); await sleep(200);
+  verify('重試成功恰安裝一次', await run(`return [fake.count('plugin:updater|download'),fake.count('plugin:updater|install'),fake.count('plugin:process|restart')]`), [3, 1, 1]);
+
+  console.log('— 自動檢查途中手動連按');
+  await launch({ ...next, checkDelay: 3000 }, { 'md-forge.release-update.dismissed-version': '0.4.1' });
+  await press(',', 2); await until(`$('.settings-drawer')`);
+  verify('自動檢查已送出', await until(`fake.count('plugin:updater|check')===1`, 8000));
+  await click('檢查更新'); await click('檢查更新');
+  await until('dlg.open', 5000); await sleep(3300);
+  verify('共用同一次查詢並顯示已略過版本', await run(`return [fake.count('installation_kind'),fake.count('plugin:updater|check'),document.querySelectorAll('dialog[open]').length,fake.count('plugin:updater|download'),fake.count('plugin:updater|install')]`), [1, 1, 1, 0, 0]);
   verify('全程無外部請求', external, []);
   verify('頁面無未處理錯誤', pageErrors, []);
   await send('Browser.close').catch(() => {});

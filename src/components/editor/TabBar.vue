@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
+import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import { useEditorStore } from '../../stores/editorStore';
 import ConfirmDialog from '../common/ConfirmDialog.vue';
 import { DOCUMENT_FORMATS } from '../../domain/file.types';
@@ -7,6 +7,12 @@ import { DOCUMENT_FORMATS } from '../../domain/file.types';
 const editorStore = useEditorStore();
 
 const pendingCloseId = ref<string | null>(null);
+const closeMessage = computed(() => {
+  const name = editorStore.tabs.find(t => t.id === pendingCloseId.value)?.document.fileName;
+  return pendingCloseId.value && editorStore.isUnverified(pendingCloseId.value)
+    ? `「${name}」的原檔無法核對，目前內容可能是唯一的一份。要保留請按 Cancel，再另存新檔；按 Discard 會永久捨棄。`
+    : `"${name}" has unsaved changes.\n\nDiscard changes and close?`;
+});
 
 // 拖拉重排（以 pointer 事件實作，避免與 Tauri 原生 drag-drop 攔截衝突）
 // dragIndex = 被拖曳的分頁索引；dragOverIndex = 目前停留的目標索引
@@ -231,7 +237,7 @@ onBeforeUnmount(() => {
 
 function requestClose(id: string): void {
   const tab = editorStore.tabs.find(t => t.id === id);
-  if (tab?.document.isDirty) {
+  if (tab && editorStore.hasUnsavedContent(tab)) {
     pendingCloseId.value = id;
   } else {
     editorStore.closeTab(id);
@@ -287,7 +293,11 @@ function cancelClose(): void {
       >
         <span class="tab-type" :class="`tab-type-${tab.document.type}`">{{ DOCUMENT_FORMATS[tab.document.type].badge }}</span>
         <span class="tab-name">{{ tab.document.fileName }}</span>
-        <span v-if="tab.document.isDirty" class="tab-dirty" title="Unsaved changes">●</span>
+        <span
+          v-if="editorStore.hasUnsavedContent(tab)"
+          class="tab-dirty"
+          :title="editorStore.isUnverified(tab.id) ? '原檔無法核對，請另存新檔' : 'Unsaved changes'"
+        >{{ editorStore.isUnverified(tab.id) ? '● 復原' : '●' }}</span>
         <button
           class="tab-close"
           title="Close tab"
@@ -313,7 +323,7 @@ function cancelClose(): void {
 
   <ConfirmDialog
     v-if="pendingCloseId"
-    :message="`&quot;${editorStore.tabs.find(t => t.id === pendingCloseId)?.document.fileName}&quot; has unsaved changes.\n\nDiscard changes and close?`"
+    :message="closeMessage"
     @confirm="confirmClose"
     @cancel="cancelClose"
   />

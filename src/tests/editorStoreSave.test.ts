@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { createPinia, setActivePinia } from 'pinia';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp, nextTick } from 'vue';
+import { createPinia, getActivePinia, setActivePinia } from 'pinia';
+import TabBar from '../components/editor/TabBar.vue';
 import { useEditorStore } from '../stores/editorStore';
 import { useFileStore } from '../stores/fileStore';
 import { invoke } from '@tauri-apps/api/core';
@@ -102,6 +104,198 @@ describe('save and type transitions', () => {
     expect(first.document.type).toBe('text'); expect(store.documentType).toBe('markdown');
     expect(store.toc[0].text).toBe('Second');
     store.switchTab(first.id); expect(store.toc).toEqual([]);
+  });
+});
+
+describe('recovered content whose original cannot be read', () => {
+  const COPY = 'ONLY COPY';
+  let disk: Record<string, string>;
+  let target: string | null;
+  let writeFails: boolean;
+  const writes = () => call.mock.calls.filter(([command]) => command === 'save_file').map(([, args]) => args);
+  const session = () => JSON.parse(localStorage.getItem('mdforge_session')!).tabs as { id: string; content: string }[];
+  const unsaved = (store: ReturnType<typeof useEditorStore>) => store.getUnsavedTabs().map(tab => tab.id);
+  async function reopen() {
+    setActivePinia(createPinia());
+    const store = useEditorStore();
+    await store.restoreSession();
+    return store;
+  }
+  beforeEach(() => {
+    disk = { 'C:/clean.md': 'clean' }; target = null; writeFails = false;
+    call.mockImplementation(async (command, args) => {
+      if (command === 'save_file_as') return target;
+      if (command === 'save_file' && writeFails) throw new Error('write denied');
+      if (command !== 'read_file') return undefined;
+      const text = disk[(args as { path: string }).path];
+      if (text === undefined) throw new Error('gone');
+      return text;
+    });
+    localStorage.setItem('mdforge_session', JSON.stringify({ activeTabId: 'clean', tabs: [
+      { id: 'clean', path: 'C:/clean.md', fileName: 'clean.md', content: 'clean', originalContent: 'clean', isDirty: false },
+      { id: 'lost', path: 'C:/lost.md', fileName: 'lost.md', content: COPY, originalContent: COPY, isDirty: false },
+    ] }));
+  });
+  it('is protected from the start and stays so after edit and revert', async () => {
+    const store = await reopen();
+    expect(unsaved(store)).toEqual(['lost']); expect(store.isDirty).toBe(false);
+    expect(JSON.parse(localStorage.getItem('mdforge_session')!).activeTabId).toBe('clean');
+    store.switchTab('lost'); expect(store.isDirty).toBe(true);
+    store.setContent('x'); store.setContent(COPY);
+    expect([unsaved(store), store.isDirty, await store.closeDocument()]).toEqual([['lost'], true, false]);
+  });
+  it('survives reopening, even when a different original becomes readable', async () => {
+    await reopen(); await reopen();
+    disk['C:/lost.md'] = 'another version';
+    for (let i = 0; i < 2; i++) {
+      const store = await reopen(); store.switchTab('lost');
+      expect([store.currentDocument?.content, unsaved(store)]).toEqual([COPY, ['lost']]);
+      await store.saveDocument(); // 另存取消
+    }
+    expect(writes()).toEqual([]);
+  });
+  it('is released when the original turns out to be identical', async () => {
+    await reopen(); disk['C:/lost.md'] = COPY;
+    const store = await reopen(); store.switchTab('lost');
+    expect([unsaved(store), store.isDirty]).toEqual([[], false]);
+    await store.saveDocument(); expect(writes()).toEqual([{ path: 'C:/lost.md', content: COPY }]);
+  });
+  it('is released only by a successful Save As', async () => {
+    const store = await reopen(); store.switchTab('lost');
+    await store.saveDocument();
+    target = 'C:/saved.md'; writeFails = true;
+    await expect(store.saveDocument()).rejects.toThrow('write denied');
+    expect([unsaved(store), store.currentDocument?.path, session()[1].content]).toEqual([['lost'], 'C:/lost.md', COPY]);
+    writeFails = false; await store.saveDocument();
+    expect(writes().slice(-1)[0]).toEqual({ path: 'C:/saved.md', content: COPY });
+    expect([unsaved(store), store.isDirty]).toEqual([[], false]);
+    disk['C:/saved.md'] = COPY; expect(unsaved(await reopen())).toEqual([]);
+  });
+  it('keeps tabs that are not restored yet when something else saves the session', async () => {
+    let finish!: (text: string) => void;
+    const read = call.getMockImplementation()!;
+    call.mockImplementation((command, args) => command === 'read_file' && (args as { path: string }).path === 'C:/clean.md'
+      ? new Promise(resolve => { finish = resolve; }) : read(command, args));
+    setActivePinia(createPinia()); const store = useEditorStore();
+    const restoring = store.restoreSession(); store.newDocument();
+    expect(session().map(tab => tab.content)).toEqual(['', 'clean', COPY]);
+    finish('clean'); await restoring;
+    expect(session().map(tab => tab.id).filter(id => ['clean', 'lost'].includes(id))).toEqual(['clean', 'lost']);
+  });
+  it('asks at every close entry point and removes it only after an explicit discard', async () => {
+    const store = await reopen(); store.switchTab('lost');
+    const root = document.createElement('div'); document.body.append(root);
+    const app = createApp(TabBar); app.use(getActivePinia()!); app.mount(root); await nextTick();
+    const tabs = () => [...root.querySelectorAll<HTMLElement>('.tab')];
+    const button = (label: string) => [...root.querySelectorAll('button')].find(item => item.textContent === label);
+    expect(tabs().map(tab => !!tab.querySelector('.tab-dirty'))).toEqual([false, true]);
+    const entries = [
+      () => tabs()[1].querySelector<HTMLElement>('.tab-close')!.click(),
+      () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true, cancelable: true })),
+      () => tabs()[1].dispatchEvent(new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true })),
+      () => window.dispatchEvent(new CustomEvent('mdforge:close-active-tab')),
+    ];
+    for (const close of entries) {
+      close(); await nextTick();
+      expect(root.querySelector('.dialog-msg')?.textContent).toMatch(/lost\.md.*唯一.*另存新檔/);
+      button('Cancel')!.click(); await nextTick();
+      expect([store.tabs.length, session()[1].content]).toEqual([2, COPY]);
+    }
+    entries[0](); await nextTick(); button('Discard')!.click(); await nextTick();
+    expect(session().map(tab => tab.id)).toEqual(['clean']);
+    tabs()[0].querySelector<HTMLElement>('.tab-close')!.click(); await nextTick();
+    expect([root.querySelector('.dialog-msg'), store.tabs.length, writes()]).toEqual([null, 0, []]);
+    app.unmount(); root.remove();
+  });
+});
+
+describe('clean legacy tabs that are not shown', () => {
+  // 帶有本版不認得的欄位，確認整筆原樣保留
+  const OLD = { id: 'old', path: 'C:/old.log', fileName: 'old.log', type: 'markdown', content: 'SOLE LEGACY\r\n', originalContent: 'SOLE LEGACY\r\n', isDirty: false, lineEnding: '\r\n', extra: 1 };
+  const OLD2 = { ...OLD, id: 'old2', path: 'C:/old2.HTML', fileName: 'old2.HTML', content: 'second', originalContent: 'second' };
+  const LOST = { id: 'lost', path: 'C:/lost.md', fileName: 'lost.md', content: 'ONLY COPY', originalContent: 'ONLY COPY', isDirty: false };
+  const CLEAN = { id: 'clean', path: 'C:/clean.md', fileName: 'clean.md', content: 'clean', originalContent: 'clean', isDirty: false };
+  const DIRTY = { id: 'dirty', path: 'C:/dirty.HTML', fileName: 'dirty.HTML', content: 'UNSAVED', originalContent: 'x', isDirty: true };
+  let target: string | null;
+  const saved = () => JSON.parse(localStorage.getItem('mdforge_session')!) as { tabs: { id: string }[]; activeTabId: string | null };
+  const hidden = () => saved().tabs.filter(tab => tab.id.startsWith('old'));
+  const shown = () => saved().tabs.map(tab => tab.id).filter(id => !id.startsWith('old'));
+  async function reopen(tabs?: object[], activeTabId: string | null = 'lost') {
+    if (tabs) localStorage.setItem('mdforge_session', JSON.stringify({ tabs, activeTabId }));
+    setActivePinia(createPinia());
+    const store = useEditorStore();
+    await store.restoreSession();
+    return store;
+  }
+  beforeEach(() => {
+    target = null;
+    call.mockImplementation(async (command, args) => {
+      if (command === 'save_file_as') return target;
+      if (command !== 'read_file') return undefined;
+      const { path } = args as { path: string };
+      if (path === 'C:/lost.md') throw new Error('gone');
+      return path === 'C:/clean.md' ? 'clean' : 'ONLY COPY';
+    });
+  });
+  afterEach(() => {
+    // 任何情境都不得讀寫舊格式原檔
+    expect(JSON.stringify(call.mock.calls)).not.toMatch(/old2?\./);
+  });
+  it('survives the immediate write for an unreadable tab', async () => {
+    const store = await reopen([OLD, LOST]);
+    expect(saved().tabs.map(tab => tab.id).sort()).toEqual(['lost', 'old']);
+    expect(hidden()).toEqual([OLD]);
+    expect([store.tabs.map(tab => tab.id), store.activeTabId, store.isUnverified('lost')]).toEqual([['lost'], 'lost', true]);
+  });
+  it.each([
+    ['first', [OLD, OLD2, LOST, CLEAN, DIRTY]], ['mixed', [LOST, OLD, CLEAN, OLD2, DIRTY]], ['last', [DIRTY, CLEAN, LOST, OLD, OLD2]],
+  ])('keeps every record once and the visible tabs unchanged (%s)', async (_name, tabs) => {
+    const visible = tabs.map(tab => tab.id).filter(id => !id.startsWith('old'));
+    let store = await reopen(tabs, 'clean');
+    for (let i = 0; i < 3; i++) {
+      expect([store.tabs.map(tab => tab.id), store.activeTabId, saved().activeTabId]).toEqual([visible, 'clean', 'clean']);
+      expect([hidden(), shown()]).toEqual([[OLD, OLD2], visible]);
+      expect(store.tabs.find(tab => tab.id === 'dirty')!.document).toMatchObject({ path: null, fileName: 'dirty.HTML.txt', type: 'text', content: 'UNSAVED' });
+      expect(store.getUnsavedTabs().map(tab => tab.id).sort()).toEqual(['dirty', 'lost']);
+      store = await reopen();
+    }
+  });
+  it('survives editing, saving, Save As and reordering', async () => {
+    const store = await reopen([OLD, LOST, OLD2, CLEAN]);
+    store.setContent('edited'); expect(hidden()).toEqual([OLD, OLD2]);
+    target = 'C:/saved.md'; await store.saveDocument(); expect(hidden()).toEqual([OLD, OLD2]);
+    store.switchTab('clean'); store.setContent('changed'); await store.saveDocument();
+    store.moveTab(0, 1);
+    expect([hidden(), shown()]).toEqual([[OLD, OLD2], ['clean', 'lost']]);
+  });
+  it('survives closing the last visible tab without bringing discarded tabs back', async () => {
+    let store = await reopen([LOST, OLD, CLEAN]);
+    store.closeTab('lost'); store.closeTab('clean');
+    for (let i = 0; i < 3; i++) {
+      expect([saved().tabs, store.tabs, store.activeTabId]).toEqual([[OLD], [], null]);
+      store = await reopen();
+    }
+  });
+  it('is not shown and blocks nothing when it is all that is left', async () => {
+    const store = await reopen([OLD], 'old');
+    expect([store.tabs, store.getUnsavedTabs(), store.isDirty]).toEqual([[], [], false]);
+    store.newDocument(); store.setContent('new');
+    expect([hidden(), shown()]).toEqual([[OLD], [store.activeTabId]]);
+    const again = await reopen();
+    expect([again.tabs.map(tab => tab.document.content), hidden()]).toEqual([['new'], [OLD]]);
+  });
+  it.each([['before', [OLD, CLEAN, LOST]], ['after', [CLEAN, LOST, OLD]]])('is saved once when something saves the session during restore (%s)', async (_name, tabs) => {
+    let finish!: (text: string) => void;
+    const read = call.getMockImplementation()!;
+    call.mockImplementation((command, args) => (args as { path?: string })?.path === 'C:/clean.md'
+      ? new Promise(resolve => { finish = resolve; }) : read(command, args));
+    localStorage.setItem('mdforge_session', JSON.stringify({ tabs, activeTabId: 'clean' }));
+    setActivePinia(createPinia()); const store = useEditorStore();
+    const restoring = store.restoreSession(); store.newDocument();
+    const added = store.activeTabId!;
+    expect([hidden(), shown().sort()]).toEqual([[OLD], [added, 'clean', 'lost'].sort()]);
+    finish('clean'); await restoring;
+    expect([hidden(), shown().sort()]).toEqual([[OLD], [added, 'clean', 'lost'].sort()]);
   });
 });
 

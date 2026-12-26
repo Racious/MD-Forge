@@ -34,6 +34,8 @@ interface SessionTab {
   originalContent: string;
   type?: DocumentType;
   lineEnding?: LineEnding;
+  /** 原檔讀不到或與快取不符，內容尚未另存；正常分頁不寫入 */
+  unverified?: true;
 }
 
 interface SessionData {
@@ -52,10 +54,17 @@ export const useEditorStore = defineStore('editor', () => {
   // Tab state
   const tabs = ref<Tab[]>([]);
   const activeTabId = ref<string | null>(null);
-  // 還原時讀不到原檔的分頁：內容可能只剩這一份，另行儲存前視為未儲存（不寫入 session）
-  const unverifiedTabs = new Set<string>();
+  // 還原時無法核對原檔的分頁：內容可能只剩這一份，另存成功或明確捨棄前一律視為未儲存
+  const unverifiedTabs = ref(new Set<string>());
+  // 還原途中尚未載入的分頁；其間若有其他操作存 session，須一併保留
+  let pendingRestore: SessionTab[] = [];
+  // 格式不支援而未展示的舊分頁：快取可能是唯一的一份，每次存 session 都原樣帶上
+  let hiddenTabs: SessionTab[] = [];
 
-  const isDirty = computed(() => currentDocument.value?.isDirty ?? false);
+  const isDirty = computed(() => {
+    const tab = tabs.value.find(({ id }) => id === activeTabId.value);
+    return tab ? hasUnsavedContent(tab) : currentDocument.value?.isDirty ?? false;
+  });
   const fileName = computed(() => currentDocument.value?.fileName ?? '');
   const documentType = computed<DocumentType>(() => currentDocument.value?.type ?? 'markdown');
   const isMarkdownDocument = computed(() => documentType.value === 'markdown');
@@ -68,10 +77,18 @@ export const useEditorStore = defineStore('editor', () => {
     return text ? text.split('\n').length : 0;
   });
 
-  /** 結束程式會失去內容的分頁，含非目前頁；不以 session 快取作為已儲存的依據。 */
+  /** 內容無法與原檔核對，須另存新檔才能確定保留。 */
+  function isUnverified(id: string): boolean {
+    return unverifiedTabs.value.has(id);
+  }
+
+  /** 關閉或結束程式會失去內容；標示、關閉確認與更新共用此判斷，不以 session 快取作為已儲存的依據。 */
+  function hasUnsavedContent({ id, document: doc }: Tab): boolean {
+    return doc.isDirty || doc.content !== doc.originalContent || (!doc.path && doc.content !== '') || isUnverified(id);
+  }
+
   function getUnsavedTabs(): Tab[] {
-    return tabs.value.filter(({ id, document: doc }) =>
-      doc.isDirty || doc.content !== doc.originalContent || (!doc.path && doc.content !== '') || unverifiedTabs.has(id));
+    return tabs.value.filter(hasUnsavedContent);
   }
 
   function setContent(content: string): void {
@@ -109,7 +126,7 @@ export const useEditorStore = defineStore('editor', () => {
     doc.isDirty = doc.content !== saved;
     doc.lastSavedAt = new Date().toISOString();
     const tab = tabs.value.find(t => t.document === doc);
-    if (tab) unverifiedTabs.delete(tab.id);
+    if (tab) unverifiedTabs.value.delete(tab.id);
     if (currentDocument.value === doc) renderPreview();
     saveSession();
   }
@@ -159,6 +176,7 @@ export const useEditorStore = defineStore('editor', () => {
     if (tabIndex === -1) return;
 
     tabs.value.splice(tabIndex, 1);
+    unverifiedTabs.value.delete(id);
 
     if (activeTabId.value === id) {
       if (tabs.value.length > 0) {
@@ -211,7 +229,8 @@ export const useEditorStore = defineStore('editor', () => {
     const doc = currentDocument.value;
     if (!doc) return;
 
-    if (doc.path) {
+    // 無法核對的原檔不直接覆寫，改由使用者選擇存放位置
+    if (doc.path && !(activeTabId.value && isUnverified(activeTabId.value))) {
       const before = doc.content;
       const saved = contentForSave(doc);
       await saveFile(doc.path, saved);
@@ -246,16 +265,17 @@ export const useEditorStore = defineStore('editor', () => {
 
   function saveSession(): void {
     const session: SessionData = {
-      tabs: tabs.value.map(t => ({
+      tabs: [...tabs.value.map((t): SessionTab => ({
         id: t.id,
         fileName: t.document.fileName,
         path: t.document.path,
         content: t.document.content,
-        isDirty: t.document.isDirty,
+        isDirty: t.document.isDirty || isUnverified(t.id),
         originalContent: t.document.originalContent,
         type: t.document.type,
         lineEnding: t.document.lineEnding,
-      })),
+        ...(isUnverified(t.id) && { unverified: true }),
+      })), ...hiddenTabs, ...pendingRestore],
       activeTabId: activeTabId.value,
     };
     try {
@@ -276,10 +296,16 @@ export const useEditorStore = defineStore('editor', () => {
       const session = JSON.parse(raw) as SessionData;
       if (!session.tabs?.length) return false;
 
+      pendingRestore = [...session.tabs];
+      hiddenTabs = [];
       for (const tabData of session.tabs) {
         const nameOrPath = tabData.path ?? tabData.fileName;
         const recoverUnsupported = !isSupportedFile(nameOrPath);
-        if (recoverUnsupported && !tabData.isDirty) continue;
+        if (recoverUnsupported && !tabData.isDirty) {
+          pendingRestore.shift();
+          hiddenTabs.push(tabData);
+          continue;
+        }
         let content = tabData.content;
         let originalContent = tabData.originalContent;
 
@@ -288,9 +314,11 @@ export const useEditorStore = defineStore('editor', () => {
             const diskContent = await readFile(tabData.path);
             originalContent = diskContent;
             content = tabData.isDirty ? tabData.content : diskContent;
+            // 上次讀不到、這次讀到：內容相同才算核對完成
+            if (tabData.unverified && content !== diskContent) unverifiedTabs.value.add(tabData.id);
           } catch {
-            // 檔案已移除，用 session 內容
-            unverifiedTabs.add(tabData.id);
+            // 檔案已移除或暫時讀不到，用 session 內容
+            unverifiedTabs.value.add(tabData.id);
           }
         }
 
@@ -308,6 +336,7 @@ export const useEditorStore = defineStore('editor', () => {
 
         const tab: Tab = { id: tabData.id, document: doc };
         tabs.value.push(tab);
+        pendingRestore.shift();
       }
 
       if (!tabs.value.length) return false;
@@ -317,10 +346,14 @@ export const useEditorStore = defineStore('editor', () => {
       } else if (tabs.value.length > 0) {
         switchTab(tabs.value[0].id);
       }
+      // 立即記下保護狀態，否則下次啟動時會被原檔位置的其他內容取代
+      if (unverifiedTabs.value.size) saveSession();
 
       return true;
     } catch {
       return false;
+    } finally {
+      pendingRestore = [];
     }
   }
 
@@ -371,6 +404,8 @@ export const useEditorStore = defineStore('editor', () => {
     activeTabId,
     isDirty,
     getUnsavedTabs,
+    hasUnsavedContent,
+    isUnverified,
     fileName,
     documentType,
     isMarkdownDocument,

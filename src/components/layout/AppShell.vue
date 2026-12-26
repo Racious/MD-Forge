@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted } from 'vue';
+import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue';
 import EditorToolbar from '../editor/EditorToolbar.vue';
 import TabBar from '../editor/TabBar.vue';
 import Sidebar from './Sidebar.vue';
@@ -36,6 +36,15 @@ function openSettingsFromPalette(): void {
   showPalette.value = false;
   showSettings.value = true;
 }
+
+// 從更新視窗明確返回編輯：收起上層面板，等更新視窗還原焦點後再移到編輯區
+watch(() => updateStore.editRequests, async () => {
+  showSettings.value = false;
+  showPalette.value = false;
+  if (editorStore.viewMode === 'preview') editorStore.setViewMode('split');
+  await nextTick();
+  shellRef.value?.querySelector<HTMLElement>('.cm-content')?.focus();
+});
 
 function handleKey(e: KeyboardEvent): void {
   const mod = e.ctrlKey || e.metaKey;

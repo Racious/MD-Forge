@@ -80,12 +80,24 @@ describe('unsaved content in any tab', () => {
     handlers.read_file = ({ path }) => { if (path === 'C:/missing.md') throw new Error('gone'); return path === 'C:/disk.md' ? 'disk' : 'dirty'; };
     await editor.restoreSession();
     expect(editor.getUnsavedTabs().map(item => item.id)).toEqual(['missing', 'unnamed', 'dirty', 'legacy']);
-    // 存檔成功後該分頁解除
+    // 原檔讀不到的分頁須另存成功才解除
     editor.switchTab('missing'); await editor.saveDocument();
+    expect(editor.getUnsavedTabs()).toHaveLength(4); expect(mocks.invoke).not.toHaveBeenCalledWith('save_file', expect.anything());
+    handlers.save_file_as = () => 'C:/saved.md'; await editor.saveDocument();
     expect(editor.getUnsavedTabs().map(item => item.id)).toEqual(['unnamed', 'dirty', 'legacy']);
-    // 標記只在記憶體，不改變 session 格式
+    // 正常分頁的 session 格式不變
     expect(Object.keys(JSON.parse(localStorage.getItem('mdforge_session')!).tabs[0]).sort())
       .toEqual(['content', 'fileName', 'id', 'isDirty', 'lineEnding', 'originalContent', 'path', 'type']);
+  });
+  it('advises Save As for recovered content instead of closing the tab', async () => {
+    localStorage.setItem('mdforge_session', JSON.stringify({ activeTabId: 'clean', tabs: ['clean', 'lost'].map(id => (
+      { id, path: `C:/${id}.md`, fileName: `${id}.md`, content: id, originalContent: id, isDirty: false })) }));
+    handlers.read_file = ({ path }) => { if (path === 'C:/lost.md') throw new Error('gone'); return 'clean'; };
+    await editor.restoreSession(); await update.installUpdate();
+    expect(update.installBlocked).toMatch(/「lost\.md」.*另存新檔/); expect(update.installBlocked).not.toMatch(/關閉|clean/);
+    editor.switchTab('clean'); editor.setContent('改過'); await update.installUpdate();
+    expect(update.installBlocked).toMatch(/尚未儲存：「clean\.md」.*「lost\.md」.*另存新檔/);
+    expect(download).not.toHaveBeenCalled(); expect(install).not.toHaveBeenCalled();
   });
   it('summarizes many unsaved tabs', () => {
     expect(exitBlocker(['a', 'b', 'c', 'd', 'e', 'f'])).toContain('「e」等 6 個分頁');

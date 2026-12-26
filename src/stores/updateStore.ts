@@ -18,6 +18,12 @@ type CheckStatus = 'idle' | 'checking' | 'available' | 'uptodate' | 'error';
 /** failed：可重試；已下載或已安裝的部分不重做。 */
 type InstallPhase = 'idle' | 'downloading' | 'installing' | 'restarting' | 'failed';
 
+/** 進行中的檢查；途中有手動要求時 silent 轉為 false，結果即以手動方式呈現。 */
+interface CheckRequest {
+  silent: boolean;
+  promise: Promise<void>;
+}
+
 interface FoundUpdate {
   version: string;
   currentVersion: string;
@@ -27,6 +33,8 @@ interface FoundUpdate {
 }
 
 const CHECK_TIMEOUT_MS = 30_000;
+/** 整段下載的上限，由原生端中止連線；檢查的逾時不會沿用到下載。 */
+const DOWNLOAD_TIMEOUT_MS = 300_000;
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -70,6 +78,8 @@ export const useUpdateStore = defineStore('update', () => {
   const remindFailed = ref(false);
   const pageMessage = ref('');
   const pageFailed = ref(false);
+  /** 每次「返回編輯」加一，供版面回應。 */
+  const editRequests = ref(0);
 
   const installPhase = ref<InstallPhase>('idle');
   const installError = ref('');
@@ -96,9 +106,8 @@ export const useUpdateStore = defineStore('update', () => {
   let pending: Update | null = null;
   let downloaded = false;
   let installed = false; // 已安裝但重啟失敗時，重試只需再重啟
-  let checkSequence = 0; // 只有最新一次檢查的回應有效
   let manuallyChecked = false; // 手動檢查過後，自動檢查一律讓位
-  let inFlight: { silent: boolean; promise: Promise<void> } | null = null;
+  let inFlight: CheckRequest | null = null; // 已放棄的檢查不在此，其回應無效
 
   function clearMessages(): void {
     installError.value = '';
@@ -120,10 +129,11 @@ export const useUpdateStore = defineStore('update', () => {
     clearMessages();
   }
 
-  async function runCheck(silent: boolean, sequence: number): Promise<void> {
+  async function runCheck(request: CheckRequest): Promise<void> {
     try {
       const [found, kind] = await Promise.all([findUpdate(), getInstallationKind()]);
-      if (sequence !== checkSequence) return release(found?.installer);
+      if (request !== inFlight) return release(found?.installer);
+      const { silent } = request;
       // 略過紀錄只擋自動提醒，手動檢查一律顯示
       if (!found || (silent && isVersionSkipped(found.version))) {
         release(found?.installer);
@@ -140,9 +150,9 @@ export const useUpdateStore = defineStore('update', () => {
       status.value = 'available';
       dialog.value = 'available';
     } catch (error) {
-      if (sequence !== checkSequence) return;
-      status.value = silent ? 'idle' : 'error';
-      if (silent) return;
+      if (request !== inFlight) return;
+      status.value = request.silent ? 'idle' : 'error';
+      if (request.silent) return;
       clearMessages();
       errorMessage.value = errorText(error);
       dialog.value = 'error';
@@ -151,22 +161,25 @@ export const useUpdateStore = defineStore('update', () => {
 
   /**
    * 檢查更新。silent 用於啟動：無更新或失敗都不打擾，並遵守略過紀錄。
-   * 手動檢查會取代進行中的自動檢查；同類的重複檢查共用進行中的那一次。
+   * 重疊的檢查共用進行中的那一次；其中只要有手動要求，就以手動方式呈現結果。
    */
   function checkForUpdates({ silent = false } = {}): Promise<void> {
     // 視窗已有新版時須先由使用者選擇，不替換眼前的內容；失敗視窗可直接重試
     if (dialog.value === 'available' || (silent && (dialog.value || manuallyChecked))) return Promise.resolve();
-    if (inFlight && (silent || !inFlight.silent)) return inFlight.promise;
-    const sequence = ++checkSequence;
     if (!silent) {
       manuallyChecked = true;
       status.value = 'checking';
     }
-    const promise = runCheck(silent, sequence).finally(() => {
-      if (sequence === checkSequence) inFlight = null;
+    if (inFlight) {
+      if (!silent) inFlight.silent = false;
+      return inFlight.promise;
+    }
+    const request: CheckRequest = { silent, promise: Promise.resolve() };
+    inFlight = request;
+    request.promise = runCheck(request).finally(() => {
+      if (request === inFlight) inFlight = null;
     });
-    inFlight = { silent, promise };
-    return promise;
+    return request.promise;
   }
 
   /** 視窗已關閉或更新中時，遲到的操作一律不處理。 */
@@ -174,8 +187,11 @@ export const useUpdateStore = defineStore('update', () => {
     return dialog.value === 'available' && !installing.value;
   }
 
-  function unsavedNames(): string[] {
-    return editor.getUnsavedTabs().map(tab => tab.document.fileName);
+  function unsavedNames(): [unsaved: string[], unverified: string[]] {
+    const tabs = editor.getUnsavedTabs();
+    const names = (unverified: boolean) =>
+      tabs.filter(tab => editor.isUnverified(tab.id) === unverified).map(tab => tab.document.fileName);
+    return [names(false), names(true)];
   }
 
   function fail(message: string): void {
@@ -189,7 +205,7 @@ export const useUpdateStore = defineStore('update', () => {
     if (!canChoose() || !update || action.value === 'download') return;
     clearMessages();
     // 下載前先擋一次，不讓使用者白等；真正的防線在下方安裝前
-    const blocked = exitBlocker(unsavedNames());
+    const blocked = exitBlocker(...unsavedNames());
     if (blocked) {
       installBlocked.value = blocked;
       return;
@@ -211,7 +227,7 @@ export const useUpdateStore = defineStore('update', () => {
             received += event.data.chunkLength;
             if (total > 0) downloadProgress.value = Math.min(100, Math.round((received / total) * 100));
           } else downloadProgress.value = 100;
-        });
+        }, { timeout: DOWNLOAD_TIMEOUT_MS });
         downloaded = true;
       } catch (error) {
         return fail(`下載失敗：${errorText(error)}`);
@@ -221,7 +237,7 @@ export const useUpdateStore = defineStore('update', () => {
     }
 
     // 下載期間仍可能有第二實例開檔、對話框存檔等變化：重新檢查並同步鎖定，之後立即送出安裝，中間不得有 await
-    const denied = acquireExit(unsavedNames());
+    const denied = acquireExit(...unsavedNames());
     if (denied) {
       installPhase.value = 'idle';
       installBlocked.value = `${installed ? '更新已安裝，尚未重新啟動。' : '更新已下載，尚未安裝。'}${denied}`;
@@ -232,7 +248,7 @@ export const useUpdateStore = defineStore('update', () => {
         installPhase.value = 'installing';
         await update.install();
         installed = true;
-        const changed = exitBlocker(unsavedNames());
+        const changed = exitBlocker(...unsavedNames());
         if (changed) {
           releaseExit();
           installPhase.value = 'idle';
@@ -281,16 +297,17 @@ export const useUpdateStore = defineStore('update', () => {
     if (dialog.value !== 'error') return remindLater();
     dialog.value = null;
     if (status.value !== 'checking') return;
-    checkSequence++;
     inFlight = null;
     status.value = 'idle';
   }
 
-  /** 被未儲存內容擋下時回到編輯：等同下次提醒，並切到第一個需要處理的分頁。 */
+  /** 被未儲存內容擋下時回到編輯：等同下次提醒，切到第一個需要處理的分頁，並由版面收起設定、聚焦編輯區。 */
   function returnToEditing(): void {
     dismiss();
+    if (dialog.value !== null) return;
     const [tab] = editor.getUnsavedTabs();
-    if (dialog.value === null && tab) editor.switchTab(tab.id);
+    if (tab) editor.switchTab(tab.id);
+    editRequests.value++;
   }
 
   /** 開啟官方發行頁；視窗保留，讓使用者自行決定提醒方式。 */
@@ -321,6 +338,7 @@ export const useUpdateStore = defineStore('update', () => {
     remindFailed,
     pageMessage,
     pageFailed,
+    editRequests,
     installPhase,
     installError,
     installBlocked,
