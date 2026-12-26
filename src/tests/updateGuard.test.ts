@@ -7,6 +7,18 @@ import { exportAsHtml } from '../services/htmlExportService';
 import { readFile, saveFile } from '../services/fileSystemService';
 import { exitBlocker, releaseExit, trackWork } from '../services/updateGuard';
 
+/** 讀出已保存的分頁：索引與各分頁紀錄分開存放，舊格式則存在同一筆。 */
+function savedSession(): any {
+  const index = JSON.parse(localStorage.getItem('mdforge_session')!);
+  if (!index?.entries) return index;
+  return { activeTabId: index.activeTabId, tabs: index.entries.map((seq: number) => {
+    const { version, tab, ...flags } = JSON.parse(localStorage.getItem(`mdforge_session.tab.${seq}`)!);
+    const short = 'sameOriginal' in flags;
+    if (version !== 2 || Object.keys(flags).length !== Number(short) || (short && (flags.sameOriginal !== true || tab.originalContent !== null))) throw new Error('分頁紀錄不符合寫入格式');
+    return short ? { ...tab, originalContent: tab.content } : tab;
+  }) };
+}
+
 // 真實 store＋假 IPC 與假更新器：不碰磁碟、不連網、不安裝、不重啟。
 const mocks = vi.hoisted(() => ({ invoke: vi.fn(), check: vi.fn(), relaunch: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke, convertFileSrc: (path: string) => path }));
@@ -86,7 +98,7 @@ describe('unsaved content in any tab', () => {
     handlers.save_file_as = () => 'C:/saved.md'; await editor.saveDocument();
     expect(editor.getUnsavedTabs().map(item => item.id)).toEqual(['unnamed', 'dirty', 'legacy']);
     // 正常分頁的 session 格式不變
-    expect(Object.keys(JSON.parse(localStorage.getItem('mdforge_session')!).tabs[0]).sort())
+    expect(Object.keys(savedSession().tabs[0]).sort())
       .toEqual(['content', 'fileName', 'id', 'isDirty', 'lineEnding', 'originalContent', 'path', 'type']);
   });
   it('advises Save As for recovered content instead of closing the tab', async () => {
@@ -120,7 +132,7 @@ describe('changes while downloading', () => {
     const run = update.installUpdate();
     open('second.md'); gate.resolve(); await run;
     expect(install).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(localStorage.getItem('mdforge_session')!).tabs).toHaveLength(1);
+    expect(savedSession().tabs).toHaveLength(1);
   });
   it('stops when a save is still pending at the end of the download', async () => {
     const saving = deferred(); const gate = deferred(); download.mockReturnValue(gate.promise);

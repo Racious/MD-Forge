@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch, nextTick, onMounted, ref } from 'vue';
+import { computed, watch, nextTick, onMounted, onUnmounted, ref } from 'vue';
 import { useEditorStore } from '../../stores/editorStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 
@@ -28,26 +28,37 @@ async function initMermaid() {
   });
 }
 
+// 圖表原文隨元素保留，主題變更時可就地重繪；元素移除後一併釋放
+const diagramSource = new WeakMap<HTMLElement, string>();
+let mermaidRun = 0;
+
 async function renderMermaid() {
-  if (!previewRef.value) return;
-  const sources = previewRef.value.querySelectorAll<HTMLElement>('pre.mermaid-source');
-  if (!sources.length) return;
+  // 內容或主題又變時，由新的一輪接手，舊的一輪不再繼續
+  const current = ++mermaidRun;
+  if (!previewRef.value?.querySelector('pre.mermaid-source, .mermaid-block')) return;
 
   await initMermaid();
+  if (current !== mermaidRun || !previewRef.value) return;
 
-  for (const pre of sources) {
-    const code = pre.textContent ?? '';
+  for (const element of previewRef.value.querySelectorAll<HTMLElement>('pre.mermaid-source, .mermaid-block')) {
+    const code = diagramSource.get(element) ?? (element.matches('pre') ? element.textContent ?? '' : '');
     if (!code.trim()) continue;
 
-    const wrapper = document.createElement('div');
-    wrapper.className = 'mermaid-block';
-    pre.replaceWith(wrapper);
+    let wrapper = element;
+    if (element.matches('pre')) {
+      wrapper = document.createElement('div');
+      wrapper.className = 'mermaid-block';
+      diagramSource.set(wrapper, code);
+      element.replaceWith(wrapper);
+    }
 
     try {
       const id = `mermaid-${Math.random().toString(36).slice(2, 9)}`;
       const { svg } = await mermaid!.render(id, code);
+      if (current !== mermaidRun) return;
       wrapper.innerHTML = svg;
     } catch {
+      if (current !== mermaidRun) return;
       const escaped = code.replace(/</g, '&lt;').replace(/>/g, '&gt;');
       wrapper.innerHTML = `<pre class="mermaid-error">${escaped}</pre>`;
     }
@@ -59,20 +70,14 @@ watch(html, async () => {
   await renderMermaid();
 });
 
-watch(() => settingsStore.theme, async () => {
-  if (!previewRef.value) return;
-  mermaidTheme = '';
-  await initMermaid();
-  // Re-render: need full re-render since SVGs have baked-in colors
-  // editorStore.renderPreview() will trigger html watch
-  const { useEditorStore: useEditor } = await import('../../stores/editorStore');
-  useEditor().renderPreview();
-});
+// SVG 內含配色，主題變更時須重繪圖表；其餘內容由 CSS 變數處理
+watch(() => settingsStore.theme, renderMermaid);
 
 onMounted(async () => {
   await nextTick();
   await renderMermaid();
 });
+onUnmounted(() => { mermaidRun++; });
 </script>
 
 <template>

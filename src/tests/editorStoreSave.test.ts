@@ -8,6 +8,18 @@ import { invoke } from '@tauri-apps/api/core';
 import { getDocumentType } from '../domain/file.types';
 import type { DocumentType } from '../domain/markdown.types';
 
+/** 讀出已保存的分頁：索引與各分頁紀錄分開存放，舊格式則存在同一筆。 */
+function savedSession(): any {
+  const index = JSON.parse(localStorage.getItem('mdforge_session')!);
+  if (!index?.entries) return index;
+  return { activeTabId: index.activeTabId, tabs: index.entries.map((seq: number) => {
+    const { version, tab, ...flags } = JSON.parse(localStorage.getItem(`mdforge_session.tab.${seq}`)!);
+    const short = 'sameOriginal' in flags;
+    if (version !== 2 || Object.keys(flags).length !== Number(short) || (short && (flags.sameOriginal !== true || tab.originalContent !== null))) throw new Error('分頁紀錄不符合寫入格式');
+    return short ? { ...tab, originalContent: tab.content } : tab;
+  }) };
+}
+
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), convertFileSrc: (path: string) => path }));
 const call = vi.mocked(invoke);
 beforeEach(() => { localStorage.clear(); setActivePinia(createPinia()); call.mockReset(); });
@@ -113,7 +125,7 @@ describe('recovered content whose original cannot be read', () => {
   let target: string | null;
   let writeFails: boolean;
   const writes = () => call.mock.calls.filter(([command]) => command === 'save_file').map(([, args]) => args);
-  const session = () => JSON.parse(localStorage.getItem('mdforge_session')!).tabs as { id: string; content: string }[];
+  const session = () => savedSession().tabs as { id: string; content: string }[];
   const unsaved = (store: ReturnType<typeof useEditorStore>) => store.getUnsavedTabs().map(tab => tab.id);
   async function reopen() {
     setActivePinia(createPinia());
@@ -139,7 +151,7 @@ describe('recovered content whose original cannot be read', () => {
   it('is protected from the start and stays so after edit and revert', async () => {
     const store = await reopen();
     expect(unsaved(store)).toEqual(['lost']); expect(store.isDirty).toBe(false);
-    expect(JSON.parse(localStorage.getItem('mdforge_session')!).activeTabId).toBe('clean');
+    expect(savedSession().activeTabId).toBe('clean');
     store.switchTab('lost'); expect(store.isDirty).toBe(true);
     store.setContent('x'); store.setContent(COPY);
     expect([unsaved(store), store.isDirty, await store.closeDocument()]).toEqual([['lost'], true, false]);
@@ -217,7 +229,7 @@ describe('clean legacy tabs that are not shown', () => {
   const CLEAN = { id: 'clean', path: 'C:/clean.md', fileName: 'clean.md', content: 'clean', originalContent: 'clean', isDirty: false };
   const DIRTY = { id: 'dirty', path: 'C:/dirty.HTML', fileName: 'dirty.HTML', content: 'UNSAVED', originalContent: 'x', isDirty: true };
   let target: string | null;
-  const saved = () => JSON.parse(localStorage.getItem('mdforge_session')!) as { tabs: { id: string }[]; activeTabId: string | null };
+  const saved = () => savedSession() as { tabs: { id: string }[]; activeTabId: string | null };
   const hidden = () => saved().tabs.filter(tab => tab.id.startsWith('old'));
   const shown = () => saved().tabs.map(tab => tab.id).filter(id => !id.startsWith('old'));
   async function reopen(tabs?: object[], activeTabId: string | null = 'lost') {
@@ -378,6 +390,6 @@ describe('open and session paths', () => {
     expect(await store.restoreSession()).toBe(true);
     expect(store.currentDocument?.lineEnding).toBe('\r\n');
     store.saveSession();
-    expect(JSON.parse(localStorage.getItem('mdforge_session')!).tabs[0].lineEnding).toBe('\r\n');
+    expect(savedSession().tabs[0].lineEnding).toBe('\r\n');
   });
 });

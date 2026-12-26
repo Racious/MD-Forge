@@ -129,7 +129,9 @@ try {
   });
   const run = async (expression: string): Promise<any> => {
     const { result, exceptionDetails } = await send('Runtime.evaluate', { expression: `(async()=>{const $=s=>document.querySelector(s),dlg=$('dialog'),
-      btn=t=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t);${expression}})()`, awaitPromise: true, returnByValue: true });
+      btn=t=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===t),
+      session=()=>{const s=JSON.parse(localStorage.getItem('mdforge_session'));return s.entries?{activeTabId:s.activeTabId,tabs:s.entries.map(n=>{
+        const r=JSON.parse(localStorage.getItem('mdforge_session.tab.'+n));const short='sameOriginal' in r;if(r.version!==2||Object.keys(r).length!==2+short||short&&(r.sameOriginal!==true||r.tab.originalContent!==null))throw Error('分頁紀錄不符合寫入格式');if(short)r.tab.originalContent=r.tab.content;return r.tab})}:s};${expression}})()`, awaitPromise: true, returnByValue: true });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? expression);
     return result.value;
   };
@@ -159,6 +161,7 @@ try {
   const launch = async (scenario: Scenario, storage: Record<string, string> = {}): Promise<number> => {
     if (injected) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected });
     await send('Page.navigate', { url: `${origin}/blank` }); await sleep(150);
+    if (storage.mdforge_session) await run(`Object.keys(localStorage).filter(k=>k.startsWith('mdforge_session')).forEach(k=>localStorage.removeItem(k))`);
     await run(`for(const [k,v] of Object.entries(${JSON.stringify(storage)})) localStorage.setItem(k,v)`);
     injected = (await send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installFakeIpc})(${JSON.stringify(scenario)})` })).identifier;
     await send('Page.navigate', { url: origin });
@@ -256,7 +259,7 @@ try {
   const recovery = () => ({ mdforge_session: JSON.stringify({ tabs: [cached('clean', '乾淨'), cached('lost', 'ONLY COPY')], activeTabId: 'clean' }) });
   const disk = { 'C:/fixtures/clean.md': '乾淨' };
   const tabOf = (name: string) => `[...document.querySelectorAll('.tab')].find(t=>t.textContent.includes('${name}'))`;
-  const saved = `(JSON.parse(localStorage.getItem('mdforge_session')).tabs.map(t=>t.content))`;
+  const saved = `(session().tabs.map(t=>t.content))`;
   const checkFromSettings = async (): Promise<void> => {
     await press(',', 2); await until(`$('.settings-drawer')`); await sleep(300);
     await click('檢查更新'); await until('dlg.open');
@@ -312,7 +315,7 @@ try {
 
   console.log('— 未展示的舊格式分頁');
   const old = { ...cached('old', 'SOLE LEGACY'), path: 'C:/fixtures/old.log', fileName: 'old.log' };
-  const kept = `JSON.parse(localStorage.getItem('mdforge_session')).tabs.filter(t=>t.id==='old')`;
+  const kept = `session().tabs.filter(t=>t.id==='old')`;
   const touched = `fake.calls.filter(c=>JSON.stringify(c.args??null).includes('old.log')).length`;
   await launch({ ...next, disk, unreadable: 'lost' }, { mdforge_session: JSON.stringify({ tabs: [old, cached('lost', 'ONLY COPY')], activeTabId: 'lost' }) });
   for (const round of ['啟動', '重開一次', '重開兩次']) {
@@ -320,7 +323,7 @@ try {
     verify(`${round}：舊快取原樣一次、不展示、不讀寫`, await run(`return [${kept},[...document.querySelectorAll('.tab-name')].map(t=>t.textContent),!!${tabOf('lost.md')}.querySelector('.tab-dirty'),${touched}]`), [[old], ['lost.md'], true, 0]);
   }
   await clickOn(`${tabOf('lost.md')}.querySelector('.tab-close')`); await click('Discard');
-  verify('捨棄最後可見分頁後只剩舊快取', await run(`return [JSON.parse(localStorage.getItem('mdforge_session')).tabs,document.querySelectorAll('.tab').length]`), [[old], 0]);
+  verify('捨棄最後可見分頁後只剩舊快取', await run(`return [session().tabs,document.querySelectorAll('.tab').length]`), [[old], 0]);
   await launch({ ...next, disk });
   await checkFromSettings(); await click('立即更新');
   verify('舊快取不阻擋更新，捨棄的分頁不復活', await run(`return [${kept},document.querySelectorAll('.tab').length,fake.count('plugin:updater|download'),${touched}]`), [[old], 0, 1, 0]);

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick } from 'vue';
 import { useEditorStore } from '../../stores/editorStore';
 import type { TocEntry } from '../../services/markdownRenderService';
 
@@ -7,7 +7,13 @@ const editorStore = useEditorStore();
 
 const toc = computed<TocEntry[]>(() => editorStore.toc);
 
-function scrollTo(entry: TocEntry): void {
+async function scrollTo(clicked: TocEntry): Promise<void> {
+  // 輸入後目錄會稍晚更新，先換成目前文件中的同一個標題
+  const entry = editorStore.refreshTocEntry(clicked);
+  if (!entry) return;
+  await nextTick();
+  if (!editorStore.toc.includes(entry)) return; // 等待期間已換成其他文件
+
   // 捲動預覽區至對應標題
   const el = document.getElementById(entry.slug);
   if (el) {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, nextTick } from 'vue';
 import { EditorView, keymap, lineNumbers, drawSelection, highlightActiveLine } from '@codemirror/view';
-import { EditorState, Compartment } from '@codemirror/state';
+import { EditorState, Compartment, MapMode, type ChangeSet, type Text } from '@codemirror/state';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { indentOnInput } from '@codemirror/language';
 import { documentLanguage, documentTheme, documentFont } from '../../services/editorLanguageService';
@@ -23,6 +23,20 @@ const wrapCompartment = new Compartment();
 const tabStates = new Map<string, EditorState>();
 let displayedTabId: string | null = null;
 
+// 目錄產生之後的編輯，用來換算標題的新位置；目錄更新或換分頁時重新開始
+let sinceToc: { doc: Text; changes: ChangeSet } | null = null;
+watch(() => editorStore.toc, () => { sinceToc = null; }, { flush: 'sync' });
+
+function currentLine(tocLine: number): number | null {
+  if (!view || !sinceToc || tocLine > sinceToc.doc.lines) return null;
+  const { from, to } = sinceToc.doc.line(tocLine);
+  // 開頭的 # 被刪除，或行尾連同後文一起被刪除，都代表原標題已不存在
+  const position = sinceToc.changes.mapPos(from, 1, MapMode.TrackAfter);
+  if (position === null || sinceToc.changes.mapPos(to, 1, MapMode.TrackDel) === null) return null;
+  return view.state.doc.lineAt(position).number;
+}
+editorStore.setTocLineMapper(currentLine);
+
 function buildLanguageExtension() {
   return documentLanguage(editorStore.documentType);
 }
@@ -39,6 +53,11 @@ function buildStaticExtensions() {
       if (update.docChanged && !updating) {
         const doc = editorStore.currentDocument;
         if (!doc) return;
+        if (doc.type === 'markdown') {
+          sinceToc = sinceToc
+            ? { doc: sinceToc.doc, changes: sinceToc.changes.compose(update.changes) }
+            : { doc: update.startState.doc, changes: update.changes };
+        }
         const ending = doc.lineEnding ?? detectLineEnding(doc.content);
         editorStore.setContent(update.state.doc.sliceString(0, update.state.doc.length, ending));
       }
@@ -75,6 +94,7 @@ function syncContent(newContent: string): void {
     changes: { from: 0, to: view.state.doc.length, insert: newContent },
   });
   updating = false;
+  sinceToc = null;
 }
 
 watch(
@@ -83,6 +103,7 @@ watch(
     if (view && id !== displayedTabId) {
       if (displayedTabId) tabStates.set(displayedTabId, view.state);
       displayedTabId = id;
+      sinceToc = null;
       view.setState(id && tabStates.get(id) || createEditorState());
       view.dispatch({ effects: [
         languageCompartment.reconfigure(buildLanguageExtension()),
@@ -135,14 +156,16 @@ watch(() => settingsStore.wordWrap, val => {
 watch(
   () => editorStore.pendingScrollLine,
   async (line) => {
-    if (line === null || !view) return;
+    if (line === null) return;
     await nextTick();
+    if (editorStore.pendingScrollLine !== line) return; // 已取消或改捲到別處
+    editorStore.clearPendingScroll();
+    if (!view) return;
     const doc = view.state.doc;
     if (line < 1 || line > doc.lines) return;
     const pos = doc.line(line).from;
     const block = view.lineBlockAt(pos);
     view.scrollDOM.scrollTo({ top: block.top - 20, behavior: 'smooth' });
-    editorStore.clearPendingScroll();
   }
 );
 
@@ -151,6 +174,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  editorStore.setTocLineMapper(null);
   view?.destroy();
 });
 </script>

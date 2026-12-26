@@ -1,167 +1,88 @@
 <script setup lang="ts">
-import { ref, computed, inject, watch } from 'vue';
-import { copyWithToast } from '../../composables/useToast';
+import { computed } from 'vue';
+import { jsonDisplayValue, type JsonRow } from '../../services/jsonTree';
 
-interface ExpandController {
-  signal: { value: number };
-  expandAll: { value: boolean };
-}
+/** 樹狀檢視的單一列；展開狀態、子項與複製由 JsonTreeView 管理。 */
+const props = defineProps<{ row: JsonRow; copyable: boolean }>();
+const emit = defineEmits<{ toggle: []; copyValue: []; copyPath: [] }>();
 
-const props = defineProps<{
-  nodeKey: string | number | null;
-  value: unknown;
-  depth: number;
-  isLast: boolean;
-  defaultExpandDepth: number;
-  path: string;
-}>();
+const INDENT = 24; // 每層縮排像素
+const GUIDE_OFFSET = 7; // 虛線距各層起點的像素
 
-const controller = inject<ExpandController | null>('jsonExpand', null);
-
-const valueType = computed(() => {
-  const v = props.value;
-  if (v === null) return 'null';
-  if (Array.isArray(v)) return 'array';
-  return typeof v; // object | string | number | boolean
-});
-
-const isExpandable = computed(
-  () => valueType.value === 'object' || valueType.value === 'array'
-);
-
-const entries = computed<[string | number, unknown][]>(() => {
-  if (valueType.value === 'array') {
-    return (props.value as unknown[]).map((v, i) => [i, v]);
-  }
-  if (valueType.value === 'object') {
-    return Object.entries(props.value as Record<string, unknown>);
-  }
-  return [];
-});
-
-const childCount = computed(() => entries.value.length);
-
-const expanded = ref(isExpandable.value && props.depth < props.defaultExpandDepth);
-
-if (controller) {
-  watch(
-    () => controller.signal.value,
-    () => {
-      if (isExpandable.value) expanded.value = controller.expandAll.value;
-    }
-  );
-}
-
-function toggle(): void {
-  if (isExpandable.value) expanded.value = !expanded.value;
-}
-
-const bracket = computed(() => (valueType.value === 'array' ? ['[', ']'] : ['{', '}']));
-
-const displayValue = computed(() => {
-  switch (valueType.value) {
-    case 'string':
-      return `"${props.value as string}"`;
-    case 'null':
-      return 'null';
-    default:
-      return String(props.value);
-  }
-});
+const bracket = computed(() => (props.row.type === 'array' ? ['[', ']'] : ['{', '}']));
 
 const summary = computed(() =>
-  valueType.value === 'array'
-    ? `${childCount.value} 項`
-    : `${childCount.value} 個鍵`
+  props.row.type === 'array'
+    ? `${props.row.childCount} 項`
+    : `${props.row.childCount} 個鍵`
 );
 
-function childPath(key: string | number): string {
-  if (valueType.value === 'array') return `${props.path}[${key}]`;
-  const k = String(key);
-  return /^[A-Za-z_$][\w$]*$/.test(k) ? `${props.path}.${k}` : `${props.path}[${JSON.stringify(k)}]`;
-}
-
-function copyValue(): void {
-  const v = props.value;
-  const text =
-    v !== null && typeof v === 'object'
-      ? JSON.stringify(v, null, 2)
-      : v === null
-        ? 'null'
-        : String(v);
-  copyWithToast(text, isExpandable.value ? '已複製 JSON' : '已複製值');
-}
-
-function copyPath(): void {
-  copyWithToast(props.path, '已複製路徑');
+function toggle(): void {
+  if (props.row.expandable && !props.row.closing) emit('toggle');
 }
 </script>
 
 <template>
-  <div class="json-node">
-    <div class="json-row" :class="{ clickable: isExpandable }" @click="toggle">
-      <span class="json-toggle">
-        <span v-if="isExpandable" class="json-arrow" :class="{ open: expanded }">▶</span>
-        <span v-else class="json-arrow-placeholder" />
-      </span>
+  <div
+    class="json-row"
+    :class="{ clickable: row.expandable && !row.closing, closing: row.closing }"
+    :style="{ marginLeft: `${row.depth * INDENT}px` }"
+    @click="toggle"
+  >
+    <span
+      v-if="row.depth"
+      class="json-guides"
+      :style="{ left: `${GUIDE_OFFSET - row.depth * INDENT}px`, width: `${row.depth * INDENT - GUIDE_OFFSET}px` }"
+    />
+    <span class="json-toggle">
+      <span v-if="row.expandable && !row.closing" class="json-arrow" :class="{ open: row.expanded }">▶</span>
+      <span v-else class="json-arrow-placeholder" />
+    </span>
 
-      <span v-if="nodeKey !== null" class="json-key">{{ nodeKey }}</span>
-      <span v-if="nodeKey !== null" class="json-colon">:</span>
+    <template v-if="row.closing">
+      <span class="json-bracket">{{ bracket[1] }}</span>
+      <span v-if="!row.isLast" class="json-comma">,</span>
+    </template>
 
-      <template v-if="isExpandable">
+    <template v-else>
+      <span v-if="row.key !== null" class="json-key">{{ row.key }}</span>
+      <span v-if="row.key !== null" class="json-colon">:</span>
+
+      <template v-if="row.expandable">
         <span class="json-bracket">{{ bracket[0] }}</span>
-        <span v-if="!expanded" class="json-summary">{{ summary }}</span>
-        <span v-if="!expanded" class="json-bracket">{{ bracket[1] }}</span>
-        <span v-if="!expanded && !isLast" class="json-comma">,</span>
+        <span v-if="!row.expanded" class="json-summary">{{ summary }}</span>
+        <span v-if="!row.expanded" class="json-bracket">{{ bracket[1] }}</span>
+        <span v-if="!row.expanded && !row.isLast" class="json-comma">,</span>
       </template>
 
       <template v-else>
-        <span class="json-value" :class="`type-${valueType}`">{{ displayValue }}</span>
-        <span v-if="!isLast" class="json-comma">,</span>
+        <span class="json-value" :class="`type-${row.type}`">{{ jsonDisplayValue(row) }}</span>
+        <span v-if="!row.isLast" class="json-comma">,</span>
       </template>
 
-      <span class="json-actions">
+      <span class="json-actions" @click.stop>
         <button
           class="json-copybtn"
-          :title="isExpandable ? '複製此節點 JSON' : '複製值'"
-          @click.stop="copyValue"
-        >{{ isExpandable ? '{ }' : '值' }}</button>
+          :title="row.expandable ? '複製此節點 JSON' : '複製值'"
+          :disabled="!copyable"
+          @click="emit('copyValue')"
+        >{{ row.expandable ? '{ }' : '值' }}</button>
         <button
-          v-if="depth > 0"
+          v-if="row.depth > 0"
           class="json-copybtn"
           title="複製路徑"
-          @click.stop="copyPath"
+          :disabled="!copyable"
+          @click="emit('copyPath')"
         >⧉</button>
       </span>
-    </div>
-
-    <div v-if="isExpandable && expanded" class="json-children">
-      <JsonTreeNode
-        v-for="([childKey, childValue], idx) in entries"
-        :key="String(childKey)"
-        :node-key="valueType === 'array' ? null : (childKey as string)"
-        :value="childValue"
-        :depth="depth + 1"
-        :is-last="idx === entries.length - 1"
-        :default-expand-depth="defaultExpandDepth"
-        :path="childPath(childKey)"
-      />
-      <div class="json-row closing">
-        <span class="json-toggle"><span class="json-arrow-placeholder" /></span>
-        <span class="json-bracket">{{ bracket[1] }}</span>
-        <span v-if="!isLast" class="json-comma">,</span>
-      </div>
-    </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
-.json-node {
-  font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', monospace;
-  font-size: inherit;
-  line-height: 1.6;
-}
 .json-row {
+  position: relative;
+  box-sizing: border-box;
   display: flex;
   align-items: baseline;
   white-space: pre;
@@ -211,10 +132,14 @@ function copyPath(): void {
 .json-comma {
   color: var(--color-text-muted);
 }
-.json-children {
-  padding-left: 16px;
-  border-left: 1px dashed var(--color-border);
-  margin-left: 7px;
+/* 每層一條虛線；以單一元素繪製，層數再多也不增加元素 */
+.json-guides {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(to right, var(--color-border) 0 1px, transparent 1px 24px);
+  mask-image: repeating-linear-gradient(to bottom, #000 0 3px, transparent 3px 5px);
 }
 .json-value.type-string {
   color: var(--color-success);
@@ -252,7 +177,10 @@ function copyPath(): void {
 .json-row:hover .json-copybtn {
   opacity: 1;
 }
-.json-copybtn:hover {
+.json-copybtn:disabled {
+  cursor: default;
+}
+.json-copybtn:hover:not(:disabled) {
   color: var(--color-accent);
   border-color: var(--color-border);
   background: var(--color-surface-hover);
